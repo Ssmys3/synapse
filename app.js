@@ -1,22 +1,15 @@
 // app.js — Synapse Infinite Multimodal MindMap Engine
 
-// Color association map for common concepts
-const COLOR_MAP = {
-  coffee: "#6F4E37", espresso: "#3B2F2F", mocha: "#8B5A2B",
-  milk: "#FDFBF7", tea: "#2E8B57", matcha: "#7C9D64",
-  apple: "#DC2626", red: "#EF4444", wine: "#722F37",
-  space: "#0B3D91", night: "#0A0B10", stars: "#FDE047",
-  ocean: "#0284C7", water: "#38BDF8", sky: "#7DD3FC",
-  forest: "#15803D", grass: "#22C55E", tree: "#166534",
-  sun: "#F59E0B", gold: "#EAB308", fire: "#EA580C",
-  cat: "#1E293B", shadow: "#0F172A", snow: "#F8FAFC"
-};
-
 // 1. Vis.js DataSets
 const nodes = new vis.DataSet([]);
 const edges = new vis.DataSet([]);
 const expandedNodes = new Set();
+const loadingNodes = new Set();
 let nodeCounter = 0;
+
+function makeConceptId(word) {
+  return "concept_" + word.trim().toLowerCase();
+}
 
 // 2. Physics & Visual Configuration
 const container = document.getElementById("mynetwork");
@@ -26,11 +19,11 @@ const options = {
   physics: {
     solver: "forceAtlas2Based",
     forceAtlas2Based: {
-      gravitationalConstant: -70,
-      centralGravity: 0.012,
-      springLength: 140,
-      springConstant: 0.06,
-      damping: 0.4
+      gravitationalConstant: -85,
+      centralGravity: 0.01,
+      springLength: 160,
+      springConstant: 0.05,
+      damping: 0.45
     },
     stabilization: {
       enabled: true,
@@ -53,24 +46,65 @@ const options = {
 
 const network = new vis.Network(container, data, options);
 
+// Поиск точного заголовка и тематических связей в Wikipedia (с origin=* для браузера)
+async function fetchWikipediaData(word) {
+  const searchRes = await fetch(
+    `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(word)}&srlimit=1&format=json&origin=*`
+  ).catch(() => null);
+
+  if (!searchRes || !searchRes.ok) {
+    return { wiki: null, relatedTitles: [] };
+  }
+
+  const searchJson = await searchRes.json();
+  const hits = searchJson?.query?.search || [];
+  if (hits.length === 0) {
+    return { wiki: null, relatedTitles: [] };
+  }
+
+  const bestTitle = hits[0].title;
+  const slug = encodeURIComponent(bestTitle.replace(/ /g, "_"));
+
+  const [summaryRes, relatedRes] = await Promise.all([
+    fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`).catch(() => null),
+    fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent("morelike:" + bestTitle)}&srlimit=8&format=json&origin=*`
+    ).catch(() => null)
+  ]);
+
+  const wiki = summaryRes && summaryRes.ok ? await summaryRes.json() : null;
+  const relatedJson = relatedRes && relatedRes.ok ? await relatedRes.json() : null;
+  const relatedTitles = (relatedJson?.query?.search || [])
+    .map(item => item.title)
+    .filter(title => !title.startsWith("List of "));
+
+  return { wiki, relatedTitles };
+}
+
 // 3. Multimodal Bloom Engine (Expands any node dynamically)
 async function bloomNode(parentNodeId, word) {
-  if (expandedNodes.has(parentNodeId)) {
-    return; // Already bloomed
+  if (expandedNodes.has(parentNodeId) || loadingNodes.has(parentNodeId)) {
+    return;
   }
-  expandedNodes.add(parentNodeId);
+  loadingNodes.add(parentNodeId);
+
+  const normalizedWord = word.trim().toLowerCase();
 
   try {
-    // 3 Parallel Queries: Triggers, Adjectives, Wikipedia Summary
-    const [resContext, resProps, resWiki] = await Promise.all([
-      fetch(`https://api.datamuse.com/words?rel_trg=${encodeURIComponent(word)}&max=6`),
-      fetch(`https://api.datamuse.com/words?rel_jjb=${encodeURIComponent(word)}&max=5`),
-      fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(word)}`).catch(() => null)
+    // Параллельно: Datamuse (триггеры, близкие по смыслу, прилагательные) + Wikipedia
+    const [resContext, resMeaning, resProps, wikiBundle] = await Promise.all([
+      fetch(`https://api.datamuse.com/words?rel_trg=${encodeURIComponent(normalizedWord)}&max=8`).catch(() => null),
+      fetch(`https://api.datamuse.com/words?ml=${encodeURIComponent(normalizedWord)}&max=8`).catch(() => null),
+      fetch(`https://api.datamuse.com/words?rel_jjb=${encodeURIComponent(normalizedWord)}&max=6`).catch(() => null),
+      fetchWikipediaData(word)
     ]);
 
-    const context = resContext.ok ? await resContext.json() : [];
-    const props = resProps.ok ? await resProps.json() : [];
-    const wiki = resWiki && resWiki.ok ? await resWiki.json() : null;
+    const context = resContext && resContext.ok ? await resContext.json() : [];
+    const meaning = resMeaning && resMeaning.ok ? await resMeaning.json() : [];
+    const props = resProps && resProps.ok ? await resProps.json() : [];
+    const { wiki, relatedTitles } = wikiBundle;
+
+    expandedNodes.add(parentNodeId);
 
     const newNodes = [];
     const newEdges = [];
@@ -85,14 +119,16 @@ async function bloomNode(parentNodeId, word) {
         size: 34,
         borderWidth: 2,
         color: { border: "#ffffff", background: "#050508" },
-        title: `Wikipedia: ${word}`
+        title: `Wikipedia: ${wiki.title || word}`
       });
       newEdges.push({
+        id: `${parentNodeId}--${photoId}`,
         from: parentNodeId,
         to: photoId,
         length: 130,
         color: { color: "rgba(255, 255, 255, 0.75)", highlight: "#ffffff" },
-        width: 1.8
+        width: 1.8,
+        title: "Иллюстрация Wikipedia"
       });
     }
 
@@ -110,113 +146,138 @@ async function bloomNode(parentNodeId, word) {
         title: wiki.extract || ""
       });
       newEdges.push({
+        id: `${parentNodeId}--${descId}`,
         from: parentNodeId,
         to: descId,
         length: 160,
         color: { color: "rgba(255, 255, 255, 0.35)" },
-        width: 1
+        width: 1,
+        title: "Описание Wikipedia"
       });
     }
 
-    // --- C. COLOR SWATCH NODE (if concept evokes color) ---
-    const detectedColor = COLOR_MAP[word];
-    if (detectedColor) {
-      const colorId = `color_${++nodeCounter}`;
-      newNodes.push({
-        id: colorId,
-        label: detectedColor,
-        shape: "circle",
-        color: { background: detectedColor, border: "#ffffff" },
-        font: { color: "#ffffff", size: 10, face: "monospace" },
-        size: 20,
-        borderWidth: 2
-      });
-      newEdges.push({
-        from: parentNodeId,
-        to: colorId,
-        length: 110,
-        color: { color: "rgba(255, 255, 255, 0.5)" },
-        width: 1.5
-      });
-    }
-
-    // --- D. ASSOCIATIVE WORD NODES (Nouns & Adjectives) ---
-    const seenWords = new Set([word]);
+    // --- C. ОБЪЕДИНЯЕМ КАНДИДАТОВ ИЗ WIKIPEDIA И DATAMUSE ---
+    const seenWords = new Set([normalizedWord]);
     const candidates = [];
 
+    // 1) Тематические статьи из Wikipedia (более осмысленные связи)
+    relatedTitles.forEach(title => {
+      const key = title.trim().toLowerCase();
+      if (!seenWords.has(key) && key.length <= 36) {
+        seenWords.add(key);
+        candidates.push({ word: title.trim(), tier: "wiki", reason: "Похожая тема (Wikipedia)" });
+      }
+    });
+
+    // 2) Ассоциации и близкие по смыслу понятия из Datamuse
+    meaning.forEach(item => {
+      const key = item.word.trim().toLowerCase();
+      if (!seenWords.has(key) && key.length <= 30) {
+        seenWords.add(key);
+        candidates.push({ word: item.word.trim(), tier: "core", reason: "Близко по смыслу (Datamuse)" });
+      }
+    });
+
     context.forEach(item => {
-      if (!seenWords.has(item.word) && item.word.length < 18) {
-        seenWords.add(item.word);
-        candidates.push({ word: item.word, tier: "core" });
+      const key = item.word.trim().toLowerCase();
+      if (!seenWords.has(key) && key.length <= 30) {
+        seenWords.add(key);
+        candidates.push({ word: item.word.trim(), tier: "core", reason: "Связанная ассоциация (Datamuse)" });
       }
     });
 
+    // 3) Свойства / прилагательные
     props.forEach(item => {
-      if (!seenWords.has(item.word) && item.word.length < 18) {
-        seenWords.add(item.word);
-        candidates.push({ word: item.word, tier: "prop" });
+      const key = item.word.trim().toLowerCase();
+      if (!seenWords.has(key) && key.length <= 24) {
+        seenWords.add(key);
+        candidates.push({ word: item.word.trim(), tier: "prop", reason: "Свойство / описание (Datamuse)" });
       }
     });
 
-    // Take top 6-8 distinct concepts to keep map organically clustered
-    const selected = candidates.slice(0, 7);
+    // Берём до 14 разнообразных понятий вместо 7
+    const selected = candidates.slice(0, 14);
+    const addedNodeIds = new Set();
+    const addedEdgeIds = new Set();
 
     selected.forEach((item) => {
-      const childId = `word_${++nodeCounter}`;
+      const childId = makeConceptId(item.word);
+      if (childId === parentNodeId) return;
+
+      const isWiki = item.tier === "wiki";
       const isCore = item.tier === "core";
 
-      newNodes.push({
-        id: childId,
-        label: `${item.word} +`, // "+" indicates it can bloom further!
-        concept: item.word,
-        color: {
-          background: isCore ? "#ffffff" : "#0f172a",
-          border: "#ffffff"
-        },
-        font: {
-          color: isCore ? "#000000" : "#ffffff",
-          size: isCore ? 14 : 12,
-          face: "monospace"
-        },
-        shape: "box",
-        margin: 7,
-        borderWidth: 1
-      });
+      if (!nodes.get(childId) && !addedNodeIds.has(childId)) {
+        addedNodeIds.add(childId);
+        newNodes.push({
+          id: childId,
+          label: `${item.word} +`,
+          concept: item.word,
+          color: {
+            background: isWiki ? "#bae6fd" : isCore ? "#ffffff" : "#0f172a",
+            border: isWiki ? "#38bdf8" : "#ffffff"
+          },
+          font: {
+            color: (isWiki || isCore) ? "#000000" : "#ffffff",
+            size: isWiki ? 14 : isCore ? 13 : 12,
+            face: "monospace"
+          },
+          shape: "box",
+          margin: 7,
+          borderWidth: 1,
+          title: item.reason
+        });
+      }
 
-      newEdges.push({
-        from: parentNodeId,
-        to: childId,
-        length: isCore ? 140 : 210,
-        color: {
-          color: isCore ? "rgba(255, 255, 255, 0.45)" : "rgba(255, 255, 255, 0.2)",
-          highlight: "#ffffff"
-        },
-        width: isCore ? 1.4 : 1
-      });
+      const edgeId = [parentNodeId, childId].sort().join("--");
+      if (!edges.get(edgeId) && !addedEdgeIds.has(edgeId)) {
+        addedEdgeIds.add(edgeId);
+        newEdges.push({
+          id: edgeId,
+          from: parentNodeId,
+          to: childId,
+          length: isWiki ? 170 : isCore ? 150 : 210,
+          color: {
+            color: isWiki
+              ? "rgba(56, 189, 248, 0.55)"
+              : isCore
+                ? "rgba(255, 255, 255, 0.45)"
+                : "rgba(255, 255, 255, 0.2)",
+            highlight: "#ffffff"
+          },
+          width: isWiki ? 1.8 : isCore ? 1.3 : 1,
+          title: item.reason
+        });
+      }
     });
 
-    // Add all nodes and edges in batch
-    nodes.add(newNodes);
-    edges.add(newEdges);
+    if (newNodes.length > 0) nodes.add(newNodes);
+    if (newEdges.length > 0) edges.add(newEdges);
 
+    const parent = nodes.get(parentNodeId);
+    if (parent && parent.label && parent.label.endsWith(" +")) {
+      nodes.update({ id: parentNodeId, label: parent.concept || word });
+    }
   } catch (err) {
     console.error("Bloom error:", err);
+  } finally {
+    loadingNodes.delete(parentNodeId);
   }
 }
 
 // 4. Main Search Function (Initial Root Bloom)
 async function searchWord() {
   const input = document.getElementById("wordInput");
-  const word = input.value.trim().toLowerCase();
+  const word = input.value.trim();
   if (!word) return;
 
   nodes.clear();
   edges.clear();
   expandedNodes.clear();
+  loadingNodes.clear();
   nodeCounter = 0;
 
-  // Create Root Luminous Sun
-  const rootId = "root";
+  const rootId = makeConceptId(word);
   nodes.add({
     id: rootId,
     label: word,
@@ -241,7 +302,6 @@ async function searchWord() {
 
   input.value = "";
 
-  // Immediately bloom from root!
   await bloomNode(rootId, word);
 }
 
@@ -253,23 +313,12 @@ network.on("click", async function (params) {
   const nodeData = nodes.get(clickedId);
   if (!nodeData) return;
 
-  const word = nodeData.concept || nodeData.label.replace(" +", "");
-
-  // Don't expand photo, desc, or color cards
-  if (clickedId.startsWith("photo_") || clickedId.startsWith("desc_") || clickedId.startsWith("color_")) {
+  if (clickedId.startsWith("photo_") || clickedId.startsWith("desc_")) {
     return;
   }
 
-  // Bloom further into the darkness!
+  const word = nodeData.concept || nodeData.label.replace(" +", "");
   await bloomNode(clickedId, word);
-
-  // Remove the "+" from label once bloomed
-  if (nodeData.label && nodeData.label.endsWith(" +")) {
-    nodes.update({
-      id: clickedId,
-      label: word
-    });
-  }
 });
 
 // 6. Enter Key trigger
